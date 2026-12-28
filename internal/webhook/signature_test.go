@@ -12,37 +12,28 @@ import (
 	"time"
 )
 
-func TestNewVerifierValidation(t *testing.T) {
+func TestNewVerifier(t *testing.T) {
 	t.Parallel()
 
-	if _, err := NewVerifier(VerifierConfig{}); !errors.Is(err, ErrMissingSecret) {
+	if _, err := NewVerifier(""); !errors.Is(err, ErrMissingSecret) {
 		t.Fatalf("expected ErrMissingSecret, got %v", err)
 	}
-	if _, err := NewVerifier(VerifierConfig{Secrets: []string{""}}); !errors.Is(err, ErrMissingSecret) {
-		t.Fatalf("expected ErrMissingSecret for empty secret, got %v", err)
-	}
-	if _, err := NewVerifier(VerifierConfig{Secrets: []string{"s"}, Scheme: "unknown"}); !errors.Is(err, ErrInvalidSignatureFormat) {
-		t.Fatalf("expected ErrInvalidSignatureFormat, got %v", err)
-	}
-	if _, err := NewVerifier(VerifierConfig{Secrets: []string{"s"}, Tolerance: -time.Second}); !errors.Is(err, ErrInvalidTimestamp) {
-		t.Fatalf("expected ErrInvalidTimestamp for negative tolerance, got %v", err)
+	if _, err := NewVerifier("", ""); !errors.Is(err, ErrMissingSecret) {
+		t.Fatalf("expected ErrMissingSecret for empty secrets, got %v", err)
 	}
 }
 
-func TestTimestampedHMACVerification(t *testing.T) {
+func TestVerifyAndSign(t *testing.T) {
 	t.Parallel()
 
 	now := time.Unix(1_750_000_000, 0)
 	payload := []byte(`{"id":"evt_123","type":"payment.captured","amount":2500}`)
 
-	v, err := NewVerifier(VerifierConfig{
-		Secrets:   []string{"whsec_primary", "whsec_old"},
-		Tolerance: 5 * time.Minute,
-		Now:       func() time.Time { return now },
-	})
+	v, err := NewVerifier("whsec_primary", "whsec_old")
 	if err != nil {
 		t.Fatalf("NewVerifier: %v", err)
 	}
+	v.Now = func() time.Time { return now }
 
 	t.Run("valid primary signature", func(t *testing.T) {
 		header := v.Sign(payload, now.Add(-2*time.Minute))
@@ -51,7 +42,7 @@ func TestTimestampedHMACVerification(t *testing.T) {
 		}
 	})
 
-	t.Run("valid rotated secondary secret and unknown version tag ignored", func(t *testing.T) {
+	t.Run("valid rotated secret and extra version tag ignored", func(t *testing.T) {
 		ts := now.Add(-time.Minute).Unix()
 		mac := hmac.New(sha256.New, []byte("whsec_old"))
 		mac.Write([]byte(fmt.Sprintf("%d.", ts)))
@@ -59,7 +50,7 @@ func TestTimestampedHMACVerification(t *testing.T) {
 		header := fmt.Sprintf("t=%d, v0=deadbeef, v1=%s", ts, hex.EncodeToString(mac.Sum(nil)))
 
 		if err := v.Verify(header, payload); err != nil {
-			t.Fatalf("expected rotated secret to validate, got %v", err)
+			t.Fatalf("expected rotated secret to pass, got %v", err)
 		}
 	})
 
@@ -69,7 +60,7 @@ func TestTimestampedHMACVerification(t *testing.T) {
 		valid := v.Sign(payload, now)
 		header := fmt.Sprintf("t=%d,v1=%s,%s", ts, wrong, valid[len(fmt.Sprintf("t=%d,", ts)):])
 		if err := v.Verify(header, payload); err != nil {
-			t.Fatalf("expected second v1 signature to succeed, got %v", err)
+			t.Fatalf("expected second v1 signature to pass, got %v", err)
 		}
 	})
 
@@ -80,21 +71,16 @@ func TestTimestampedHMACVerification(t *testing.T) {
 		}
 	})
 
-	t.Run("expired past timestamp fails", func(t *testing.T) {
-		header := v.Sign(payload, now.Add(-6*time.Minute))
-		if err := v.Verify(header, payload); !errors.Is(err, ErrTimestampExpired) {
-			t.Fatalf("expected ErrTimestampExpired, got %v", err)
+	t.Run("expired and future timestamps fail", func(t *testing.T) {
+		if err := v.Verify(v.Sign(payload, now.Add(-6*time.Minute)), payload); !errors.Is(err, ErrTimestampExpired) {
+			t.Fatalf("expected ErrTimestampExpired for past timestamp, got %v", err)
+		}
+		if err := v.Verify(v.Sign(payload, now.Add(6*time.Minute)), payload); !errors.Is(err, ErrTimestampExpired) {
+			t.Fatalf("expected ErrTimestampExpired for future timestamp, got %v", err)
 		}
 	})
 
-	t.Run("future timestamp beyond tolerance fails", func(t *testing.T) {
-		header := v.Sign(payload, now.Add(6*time.Minute))
-		if err := v.Verify(header, payload); !errors.Is(err, ErrTimestampExpired) {
-			t.Fatalf("expected ErrTimestampExpired, got %v", err)
-		}
-	})
-
-	t.Run("extreme future timestamp does not overflow duration check", func(t *testing.T) {
+	t.Run("extreme future timestamp does not overflow", func(t *testing.T) {
 		ts := int64(9_223_372_036_854_775_000)
 		mac := hmac.New(sha256.New, []byte("whsec_primary"))
 		mac.Write([]byte(fmt.Sprintf("%d.", ts)))
@@ -102,7 +88,7 @@ func TestTimestampedHMACVerification(t *testing.T) {
 		header := fmt.Sprintf("t=%d,v1=%s", ts, hex.EncodeToString(mac.Sum(nil)))
 
 		if err := v.Verify(header, payload); !errors.Is(err, ErrTimestampExpired) {
-			t.Fatalf("expected ErrTimestampExpired for overflow attempt, got %v", err)
+			t.Fatalf("expected ErrTimestampExpired, got %v", err)
 		}
 	})
 
@@ -113,13 +99,13 @@ func TestTimestampedHMACVerification(t *testing.T) {
 			want   error
 		}{
 			{"empty", "   ", ErrMissingSignature},
-			{"missing equals", "invalid_token", ErrInvalidSignatureFormat},
-			{"missing timestamp", "v1=" + hex.EncodeToString(make([]byte, sha256.Size)), ErrInvalidTimestamp},
-			{"non-numeric timestamp", "t=abc,v1=" + hex.EncodeToString(make([]byte, sha256.Size)), ErrInvalidTimestamp},
-			{"conflicting timestamps", fmt.Sprintf("t=%d,t=%d,v1=%s", now.Unix(), now.Unix()+1, hex.EncodeToString(make([]byte, sha256.Size))), ErrInvalidTimestamp},
-			{"missing v1", fmt.Sprintf("t=%d", now.Unix()), ErrInvalidSignatureFormat},
-			{"bad hex", fmt.Sprintf("t=%d,v1=zzzz", now.Unix()), ErrInvalidSignatureFormat},
-			{"wrong digest length", fmt.Sprintf("t=%d,v1=abcd", now.Unix()), ErrInvalidSignatureFormat},
+			{"missing equals", "invalid_token", ErrInvalidSignature},
+			{"missing timestamp", "v1=" + hex.EncodeToString(make([]byte, sha256.Size)), ErrInvalidSignature},
+			{"non-numeric timestamp", "t=abc,v1=" + hex.EncodeToString(make([]byte, sha256.Size)), ErrInvalidSignature},
+			{"conflicting timestamps", fmt.Sprintf("t=%d,t=%d,v1=%s", now.Unix(), now.Unix()+1, hex.EncodeToString(make([]byte, sha256.Size))), ErrInvalidSignature},
+			{"missing v1", fmt.Sprintf("t=%d", now.Unix()), ErrInvalidSignature},
+			{"bad hex", fmt.Sprintf("t=%d,v1=zzzz", now.Unix()), ErrInvalidSignature},
+			{"wrong digest length", fmt.Sprintf("t=%d,v1=abcd", now.Unix()), ErrInvalidSignature},
 		}
 		for _, tc := range cases {
 			tc := tc
@@ -133,85 +119,22 @@ func TestTimestampedHMACVerification(t *testing.T) {
 	})
 }
 
-func TestRawHMACVerification(t *testing.T) {
-	t.Parallel()
-
-	now := time.Unix(1_750_000_000, 0)
-	payload := []byte(`{"event":"settlement.posted"}`)
-
-	t.Run("plain and sha256-prefixed raw signature without timestamp", func(t *testing.T) {
-		v, err := NewVerifier(VerifierConfig{
-			Secrets: []string{"raw_secret"},
-			Scheme:  SchemeRawHMAC,
-			Now:     func() time.Time { return now },
-		})
-		if err != nil {
-			t.Fatalf("NewVerifier: %v", err)
-		}
-
-		mac := hmac.New(sha256.New, []byte("raw_secret"))
-		mac.Write(payload)
-		hexSig := hex.EncodeToString(mac.Sum(nil))
-
-		if err := v.Verify(hexSig, payload); err != nil {
-			t.Fatalf("plain hex verification failed: %v", err)
-		}
-		if err := v.Verify("SHA256="+hexSig, payload); err != nil {
-			t.Fatalf("prefixed hex verification failed: %v", err)
-		}
-		if err := v.Verify(v.Sign(payload, now), payload); err != nil {
-			t.Fatalf("Sign output verification failed: %v", err)
-		}
-	})
-
-	t.Run("raw hmac requiring separate timestamp header", func(t *testing.T) {
-		v, err := NewVerifier(VerifierConfig{
-			Secrets:          []string{"raw_secret"},
-			Scheme:           SchemeRawHMAC,
-			RequireTimestamp: true,
-			Tolerance:        2 * time.Minute,
-			Now:              func() time.Time { return now },
-		})
-		if err != nil {
-			t.Fatalf("NewVerifier: %v", err)
-		}
-
-		req := httptest.NewRequest(http.MethodPost, "/webhooks/generic", nil)
-		req.Header.Set(DefaultSignatureHeader, v.Sign(payload, now))
-		if err := v.VerifyRequest(req, payload); !errors.Is(err, ErrInvalidTimestamp) {
-			t.Fatalf("expected ErrInvalidTimestamp when timestamp header missing, got %v", err)
-		}
-
-		req.Header.Set(DefaultTimestampHeader, fmt.Sprintf("%d", now.Unix()))
-		if err := v.VerifyRequest(req, payload); err != nil {
-			t.Fatalf("expected valid VerifyRequest with timestamp header, got %v", err)
-		}
-
-		req.Header.Set(DefaultTimestampHeader, fmt.Sprintf("%d", now.Add(-5*time.Minute).Unix()))
-		if err := v.VerifyRequest(req, payload); !errors.Is(err, ErrTimestampExpired) {
-			t.Fatalf("expected ErrTimestampExpired, got %v", err)
-		}
-	})
-}
-
 func TestProviderRegistryAndVerifyRequest(t *testing.T) {
 	t.Parallel()
 
 	now := time.Unix(1_750_000_000, 0)
 	payload := []byte(`{"id":"evt_999"}`)
 
-	stripeVerifier, err := NewVerifier(VerifierConfig{
-		Secrets:         []string{"stripe_sec"},
-		SignatureHeader: "Stripe-Signature",
-		Now:             func() time.Time { return now },
-	})
+	stripeVerifier, err := NewVerifier("stripe_sec")
 	if err != nil {
 		t.Fatalf("NewVerifier: %v", err)
 	}
+	stripeVerifier.Header = "Stripe-Signature"
+	stripeVerifier.Now = func() time.Time { return now }
 
-	reg := NewProviderRegistry(map[string]*Verifier{
+	reg := ProviderRegistry{
 		"Stripe": stripeVerifier,
-	})
+	}
 
 	req := httptest.NewRequest(http.MethodPost, "/webhooks/stripe", nil)
 	req.Header.Set("Stripe-Signature", stripeVerifier.Sign(payload, now))
