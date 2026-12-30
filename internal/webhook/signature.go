@@ -154,9 +154,9 @@ func parseHeader(header string) (int64, [][]byte, error) {
 type ProviderRegistry map[string]*Verifier
 
 func (r ProviderRegistry) VerifyRequest(provider string, req *http.Request, body []byte) error {
-	target := strings.TrimSpace(provider)
+	target := strings.ToLower(strings.TrimSpace(provider))
 	for name, v := range r {
-		if strings.EqualFold(strings.TrimSpace(name), target) && v != nil {
+		if strings.ToLower(strings.TrimSpace(name)) == target && v != nil {
 			return v.VerifyRequest(req, body)
 		}
 	}
